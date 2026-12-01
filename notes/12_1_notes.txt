@@ -1,0 +1,4 @@
+Extra peaks are harmonics from breathing
+Look into best way to deal with mobile UI and BLE connection
+
+Long term goal is to implement plotter in a mobile app

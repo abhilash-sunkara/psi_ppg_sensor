@@ -24,6 +24,8 @@ csv_writer = None
 csv_file_handle = None
 sample_count = 0  
 
+current_hr_hz = 1
+
 
 
 def ppg_handler(data):
@@ -39,6 +41,11 @@ def ppg_handler(data):
             csv_writer.writerow([current_time, led1, led2, led3, ambient])
             
         data_queue.put((led1, led2, led3, ambient))
+
+def hr_handler(data):
+    global current_hr_hz
+    current_hr_hz = data.heartrate / 60
+
 
 async def ble_loop():
     global csv_writer, csv_file_handle
@@ -57,6 +64,7 @@ async def ble_loop():
         csv_writer.writerow(["Time", "Led 1", "Led 2", "Led 3", "Ambient Light"])
 
         await polar.start_ppg_stream(ppg_handler, 55, 22, 4)
+        await polar.start_hr_stream(hr_handler)
             
         try:
             while is_running:
@@ -64,6 +72,7 @@ async def ble_loop():
         finally:
             print("Stopping stream...")
             await polar.stop_ppg_stream()
+            await polar.stop_hr_stream()
             csv_file_handle.close()
             print("Disconnected and saved CSV.")
 
@@ -103,7 +112,9 @@ f_oneside = freq[:n_oneside]
 
 # mask for getting rr and hr
 rr_mask = (f_oneside >= 0.09) & (f_oneside <= 0.11)
-hr_mask = (f_oneside >= 0.7) & (f_oneside <= 3.5)
+# hr_mask = (f_oneside >= 0.7) & (f_oneside <= 3.5)
+
+HR_BANDWIDTH_HZ = 0.15
 
 # Pre-calculate Hanning window for the 1024-sample data slice
 # reduces spectral leakage
@@ -124,16 +135,17 @@ line4, = ax_time.plot(x_data, y_data4, animated=True, color='orange', label='Amb
 ax_time.legend(loc="upper right")
 
 # Configure FFT Spectrum
-ax_fft.set_title("One-Sided FFT Spectrum (0.1–0.3 Hz Modulation & 0.7–4.5 Hz HR)")
+ax_fft.set_title("One-Sided FFT Spectrum (0.09–0.11 Hz Modulation & Hz HR)")
+ax_fft.set_yscale("log")
 ax_fft.set_xlim(0, 3)  
-ax_fft.set_ylim(0, 50000)
+ax_fft.set_ylim(1e3, 2e6)
 ax_fft.set_xlabel("Freq (Hz)")
 ax_fft.set_ylabel("FFT Amplitude |X(freq)|")
 ax_fft.grid(True)
 
 
-ax_fft.axvspan(0.1, 0.3, color='cyan', alpha=0.18, label='Resp Band (0.1-0.3 Hz)')
-ax_fft.axvspan(0.7, 3.5, color='red', alpha=0.08, label='HR Band (0.7-3.5 Hz)')
+ax_fft.axvspan(0.09, 0.11, color='cyan', alpha=0.18, label='Resp Band (0.09-0.11 Hz)')
+hr_span = ax_fft.axvspan(0.7, 3.5, color='red', alpha=0.08, animated=True, label='HR Band')
 
 fft_zeros = np.zeros(n_oneside)
 fft_line1, = ax_fft.plot(f_oneside, fft_zeros, animated=True, color='red', label='LED 1 FFT')
@@ -144,6 +156,12 @@ fft_line3, = ax_fft.plot(f_oneside, fft_zeros, animated=True, color='blue', labe
 status_text = ax_fft.text(
     0.58, 0.78, "Buffering FFT...", transform=ax_fft.transAxes,
     fontsize=10, fontweight='bold', animated=True,
+    bbox=dict(boxstyle='round', facecolor='white', alpha=0.85)
+)
+
+hr_text = ax_time.text(
+    0.02, 0.88, "Heart Rate: -- Hz (-- BPM)", transform=ax_time.transAxes,
+    fontsize=10, fontweight='bold', color='#d93025', animated=True,
     bbox=dict(boxstyle='round', facecolor='white', alpha=0.85)
 )
 ax_fft.legend(loc="upper right", fontsize=8)
@@ -181,6 +199,8 @@ def update_graph():
             root.after(20, update_graph)
             return
 
+        hr_text.set_text(f"Heart Rate: {current_hr_hz:.2f} Hz ({current_hr_hz * 60:.0f} BPM)")
+
     
         disp_y1 = y_data1 - np.nanmean(y_data1)
         disp_y2 = y_data2 - np.nanmean(y_data2)
@@ -205,6 +225,17 @@ def update_graph():
         # checks the amount of readings that are actual data 
         valid_count = np.sum(~np.isnan(y_data1))
 
+        if 0.7 <= current_hr_hz <= 3.5:
+            hr_low = max(0.7, current_hr_hz - HR_BANDWIDTH_HZ)
+            hr_high = min(3.5, current_hr_hz + HR_BANDWIDTH_HZ)
+            hr_mask = (f_oneside >= hr_low) & (f_oneside <= hr_high)
+        else:
+            hr_low, hr_high = 0.7, 3.5
+            hr_mask = (f_oneside >= 0.7) & (f_oneside <= 3.5)
+
+        hr_span.set_x(hr_low)
+        hr_span.set_width(hr_high - hr_low)
+
         # Only generates fft if minimum sample size is reached
         if valid_count >= FFT_WINDOW:
             # gets last FFT_WINDOW number of samples
@@ -223,6 +254,8 @@ def update_graph():
             X2 = np.abs(fft(sig2, n=N_FFT)[:n_oneside])
             X3 = np.abs(fft(sig3, n=N_FFT)[:n_oneside])
 
+            
+
             # filters and squares to get magnitude
             rr_energy_1 = np.sum(X1[rr_mask] ** 2)
             hr_energy_1 = np.sum(X1[hr_mask] ** 2)
@@ -238,9 +271,15 @@ def update_graph():
             # rescaling code for max and min
             scale_mask = f_oneside >= 0.08
             fft_ymin, fft_ymax = ax_fft.get_ylim()
-            max_fft = max(np.max(X1[scale_mask]), np.max(X2[scale_mask]), np.max(X3[scale_mask]), 100)
-            if max_fft > fft_ymax or max_fft < fft_ymax * 0.8:
-                ax_fft.set_ylim(0, max_fft * 1.25)
+            
+            valid_vals = np.concatenate([X1[scale_mask], X2[scale_mask], X3[scale_mask]])
+            positive_vals = valid_vals[valid_vals > 0]
+            
+            min_fft = max(np.min(positive_vals) * 0.8, 10000.0) if positive_vals.size > 0 else 10000.0
+            max_fft = max(np.max(valid_vals), 1e4)
+
+            if max_fft > fft_ymax or max_fft < fft_ymax * 0.4 or min_fft < fft_ymin or min_fft > fft_ymin * 2.5:
+                ax_fft.set_ylim(min_fft, max_fft * 1.5)
                 rescale_needed = True
         
             
@@ -250,16 +289,19 @@ def update_graph():
             bg_time = canvas.copy_from_bbox(ax_time.bbox)
             bg_fft = canvas.copy_from_bbox(ax_fft.bbox)
 
+       
         
         canvas.restore_region(bg_time)
         ax_time.draw_artist(line1)
         ax_time.draw_artist(line2)
         ax_time.draw_artist(line3)
         ax_time.draw_artist(line4)
+        ax_time.draw_artist(hr_text)
         canvas.blit(ax_time.bbox)
 
        
         canvas.restore_region(bg_fft)
+        ax_fft.draw_artist(hr_span)
         ax_fft.draw_artist(fft_line1)
         ax_fft.draw_artist(fft_line2)
         ax_fft.draw_artist(fft_line3)
